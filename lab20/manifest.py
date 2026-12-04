@@ -6,6 +6,7 @@ import json
 import math
 import re
 import subprocess
+from decimal import ROUND_CEILING, Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -47,7 +48,9 @@ def compute_budget_cap(full_run_cost_usd: float, sprint_plan: dict) -> float:
     """Hard budget cap for N21-N23 = full_run_cost x (sum of sprint full_runs + regression_runs) x (1 + safety_margin),
     rounded UP to the next cent (beware float noise: round to 6 decimals before the ceiling)."""
     # TODO(Block 3.13 – budget cap N21-N23): round up to the cent without float noise
-    raise NotImplementedError("TODO(Block 3.13 – budget cap N21-N23)")
+    runs = sum(int(sp["full_runs"]) for sp in sprint_plan["sprints"].values()) + int(sprint_plan["regression_runs"])
+    raw = round(float(full_run_cost_usd) * runs * (1 + float(sprint_plan["safety_margin"])), 6)
+    return float(Decimal(str(raw)).quantize(Decimal("0.01"), rounding=ROUND_CEILING))
 
 
 def build_manifest(team_name: str, baseline: dict, exclusions: list[dict], k: int, n_trials: int,
@@ -73,7 +76,103 @@ def build_manifest(team_name: str, baseline: dict, exclusions: list[dict], k: in
     rel = baseline["reliability"]
     econ = baseline["economics"]
     # TODO(Block 3.14 – build manifest): fill every field; refuse an unpinned benchmark or a wrong lockfile
-    raise NotImplementedError("TODO(Block 3.14 – build manifest)")
+    bench_tree = tree_sha256(BENCH_DIR)
+    if bench_tree != pin["tree_sha256"]:
+        raise ValueError(f"benchmark tree {bench_tree} does not match PIN.json {pin['tree_sha256']}: refusing to freeze")
+    lock = check_lockfile(ROOT / "requirements.lock")
+    if not lock["ok"]:
+        raise ValueError("installed packages do not match requirements.lock: " + "; ".join(lock["mismatches"]))
+
+    task_file = SLICES / "retail_dev_task_ids.json"
+    task_sha = sha256_file(task_file)
+    sums = {}
+    for line in (SLICES / "SHA256SUMS").read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            digest, rel_path = line.split(maxsplit=1)
+            sums[rel_path.lstrip("*")] = digest.lower()
+    if sums.get(task_file.name) != task_sha:
+        raise ValueError(f"{task_file.name} sha256 {task_sha} does not match SHA256SUMS")
+    data = json.loads(task_file.read_text())
+    task_ids = data["task_ids"] if isinstance(data, dict) else data
+    excluded = {e["id"] for e in exclusions}
+    clean_file = SLICES / "retail_dev_clean_task_ids.json"
+
+    hc = harness_commit_sha(HARNESS_DIR)
+    hpin = verify_harness_pin(HARNESS_DIR)
+    release = json.loads((HARNESS_DIR / "PIN.json").read_text())
+    prompt_rel = registry["harnesses"][harness]["system_prompt"]
+    target, sim = registry["targets"][model], registry["simulators"][simulator]
+    sprint_plan = load_yaml(CONFIG / "sprint_plan.yaml")
+    cfg = load_yaml(CONFIG / "eval_config.yaml")
+
+    def r4(x):
+        return round(float(x), 4)
+
+    return {
+        "team_name": team_name,
+        "frozen_at": frozen_at or datetime.now(ICT).isoformat(timespec="seconds"),
+        "milestone": "C-M1",
+        "benchmark": {
+            "name": "tau2-bench-retail",
+            "upstream": pin.get("upstream"),
+            "version": pin.get("version"),
+            "repo_commit_sha": pin["commit_sha"],
+            "tree_sha256": bench_tree,
+            "task_ids_file": task_file.relative_to(ROOT).as_posix(),
+            "task_ids_sha256": task_sha,
+            "total_tasks": len(task_ids),
+            "evaluated_tasks": len([t for t in task_ids if t not in excluded]),
+            "clean_task_ids_file": clean_file.relative_to(ROOT).as_posix(),
+            "clean_task_ids_sha256": sha256_file(clean_file) if clean_file.exists() else None,
+            "audit_exclusions": [{"id": e["id"], "reason": e["reason"]} for e in exclusions],
+        },
+        "harness": {
+            "name": harness,
+            "git_commit_sha": hc["sha"],
+            "sha_source": hc["source"],
+            "dirty": hc["dirty"],
+            "release": release.get("release"),
+            "release_sha": release["release_sha"],
+            "release_tree_match": hpin["ok"],
+            "system_prompt_file": prompt_rel,
+            "system_prompt_sha256": sha256_file(ROOT / prompt_rel),
+        },
+        "models": {
+            "target_model": target["snapshot"],
+            "target_params": dict(target.get("params") or {}),
+            "user_simulator": sim["snapshot"],
+            "simulator_params": dict(sim.get("params") or {}),
+        },
+        "protocol": {
+            "k": int(k),
+            "n_trials": int(n_trials),
+            "seed": cfg["seed"],
+            "trial_outcome": "status of the final attempt of each (task, trial); 'error' counts as fail",
+            "pass_k_estimator": "mean over tasks of C(c,k)/C(n,k)",
+            "ci": "pass^k: percentile bootstrap over tasks (2000 resamples, seed 20261203); pass^1: Wilson 95%",
+            "guardrails": {key: guard[key] for key in ("max_turns", "max_budget_usd", "request_timeout_sec",
+                                                       "max_retries")},
+            "hard_budget_cap_usd_n21_n23": compute_budget_cap(econ["full_run_cost_usd"], sprint_plan),
+        },
+        "baseline_metrics": {
+            "N_tasks": rel["N_tasks"],
+            "pass_1": r4(rel["pass_1"]),
+            "ci_95_pass_1_wilson": [r4(x) for x in rel["pass_1_wilson_ci"]],
+            "pass_k": r4(rel["pass_k"]),
+            "ci_95_pass_k": [r4(x) for x in rel["pass_k_bootstrap_ci"]],
+            "cost_per_solved_task_usd": r4(econ["cost_per_solved_task_usd"]),
+            "latency_per_solved_task_sec": round(float(econ["latency_per_solved_task_sec"]), 2),
+            "p50_latency_sec": round(float(econ["p50_latency_sec"]), 2),
+            "p95_latency_sec": round(float(econ["p95_latency_sec"]), 2),
+            "eval_overhead_usd": r4(econ["eval_overhead_usd"]),
+            "full_run_cost_usd": r4(econ["full_run_cost_usd"]),
+        },
+        "environment": {
+            "python": lock["python"],
+            "requirements_lock_sha256": sha256_file(ROOT / "requirements.lock"),
+            "packages": lock["packages"],
+        },
+    }
 
 
 def validate_manifest(m: dict) -> list[str]:
@@ -90,7 +189,78 @@ def validate_manifest(m: dict) -> list[str]:
       * harness.dirty is not True: a manifest frozen from uncommitted harness changes is not reproducible.
     """
     # TODO(Block 3.15 – validate manifest): Gate 4 checks listed in the docstring
-    raise NotImplementedError("TODO(Block 3.15 – validate manifest)")
+    problems = []
+
+    def sec(name):
+        v = m.get(name) if isinstance(m, dict) else None
+        if not isinstance(v, dict):
+            problems.append(f"missing section '{name}'")
+            return {}
+        return v
+
+    def isnum(x):
+        return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+    def isint(x):
+        return isinstance(x, int) and not isinstance(x, bool)
+
+    team = m.get("team_name") if isinstance(m, dict) else None
+    if not isinstance(team, str) or not team.strip() or "<" in team or ">" in team:
+        problems.append(f"team_name missing or placeholder: {team!r}")
+    try:
+        ts = datetime.fromisoformat(str(m.get("frozen_at")))
+        if ts.tzinfo is None or ts.utcoffset() is None:
+            problems.append("frozen_at has no timezone offset")
+    except ValueError:
+        problems.append(f"frozen_at is not ISO-8601: {m.get('frozen_at')!r}")
+
+    bench, harness, models = sec("benchmark"), sec("harness"), sec("models")
+    protocol, metrics = sec("protocol"), sec("baseline_metrics")
+    for where, key, rx in (("benchmark", "repo_commit_sha", SHA1_RE), ("harness", "git_commit_sha", SHA1_RE),
+                           ("benchmark", "task_ids_sha256", SHA256_RE),
+                           ("harness", "system_prompt_sha256", SHA256_RE)):
+        val = {"benchmark": bench, "harness": harness}[where].get(key)
+        if not isinstance(val, str) or not rx.match(val):
+            problems.append(f"{where}.{key} is not {'40' if rx is SHA1_RE else '64'} lowercase hex: {val!r}")
+    if harness.get("dirty") is True:
+        problems.append("harness.dirty is True: frozen from uncommitted harness changes")
+
+    for key in ("target_model", "user_simulator"):
+        val = models.get(key)
+        if not isinstance(val, str) or not val:
+            problems.append(f"models.{key} missing")
+        elif "latest" in val.lower() or "preview" in val.lower():
+            problems.append(f"models.{key} is a moving alias, not a snapshot: {val!r}")
+
+    k, n = protocol.get("k"), protocol.get("n_trials")
+    if not (isint(k) and isint(n) and 1 <= k <= n):
+        problems.append(f"protocol needs integers 1 <= k <= n_trials (k={k!r}, n_trials={n!r})")
+    cap = protocol.get("hard_budget_cap_usd_n21_n23")
+    if not (isnum(cap) and cap > 0):
+        problems.append(f"protocol.hard_budget_cap_usd_n21_n23 must be > 0: {cap!r}")
+
+    p1, pk, ci = metrics.get("pass_1"), metrics.get("pass_k"), metrics.get("ci_95_pass_k")
+    for key, val in (("pass_1", p1), ("pass_k", pk)):
+        if not (isnum(val) and 0 <= val <= 1):
+            problems.append(f"baseline_metrics.{key} must be in [0, 1]: {val!r}")
+    if not (isinstance(ci, (list, tuple)) and len(ci) == 2 and all(isnum(x) for x in ci)):
+        problems.append(f"baseline_metrics.ci_95_pass_k must be [lo, hi]: {ci!r}")
+    elif isnum(pk) and not (ci[0] <= pk <= ci[1]):
+        problems.append(f"baseline_metrics.ci_95_pass_k {list(ci)} does not contain pass_k {pk}")
+    for key in ("cost_per_solved_task_usd", "latency_per_solved_task_sec", "p95_latency_sec", "eval_overhead_usd"):
+        val = metrics.get(key)
+        if not (isnum(val) and val >= 0):
+            problems.append(f"baseline_metrics.{key} must be >= 0: {val!r}")
+
+    excl = bench.get("audit_exclusions", [])
+    if not isinstance(excl, list):
+        problems.append("benchmark.audit_exclusions must be a list")
+    else:
+        for e in excl:
+            if not isinstance(e, dict) or not e.get("id") or e.get("reason") not in ("Ambiguous-Instruction",
+                                                                                    "Checker-Bug"):
+                problems.append(f"invalid audit exclusion entry: {e!r}")
+    return problems
 
 
 def write_manifest(m: dict, path: Path) -> None:
